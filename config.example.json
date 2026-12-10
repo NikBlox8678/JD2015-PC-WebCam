@@ -1,0 +1,12 @@
+{
+  "xenia": "deps/xenia",
+  "sdk_source": "deps/rexglue-sdk",
+  "sdk_package": "sdk/win-amd64",
+  "compiler_bin": "C:/Program Files/LLVM/bin",
+  "sdl_install": "sdl-install",
+  "assets": "private/assets",
+  "models": "private/kinect",
+  "state": "private/state",
+  "camera": "",
+  "height": 1.45
+}

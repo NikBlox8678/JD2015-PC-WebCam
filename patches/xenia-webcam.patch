@@ -1,0 +1,318 @@
+diff --git a/docs/building.md b/docs/building.md
+index 7dcdb83..8b5dc15 100644
+--- a/docs/building.md
++++ b/docs/building.md
+@@ -32,7 +32,7 @@ drivers.
+   Meson and the Python `mako` and `pyyaml` modules on PATH, Ninja is already
+   provided by the "C++ CMake tools for Windows" component. Install with:
+     ```
+-    python -m pip install meson mako pyyaml
++    python -m pip install meson mako pyyaml packaging
+     ```
+   Initialize the submodule along with the others (`git submodule update --init
+   third_party/mesa`). This is Windows/macOS only.
+diff --git a/src/xenia/kernel/nui/kinect_view.cc b/src/xenia/kernel/nui/kinect_view.cc
+index a7a90cb..53af964 100644
+--- a/src/xenia/kernel/nui/kinect_view.cc
++++ b/src/xenia/kernel/nui/kinect_view.cc
+@@ -22,6 +22,10 @@ DEFINE_bool(kinect_view, false,
+             "Kinect, how to stand or aim it. From the game list it shows the "
+             "camera before a game starts.",
+             "Kernel");
++DEFINE_bool(kinect_webcam_preview_mirror, false,
++            "Mirror only the webcam picture and pose overlay in Kinect View. "
++            "Does not change pose inference or the camera frames sent to games.",
++            "Kernel");
+ 
+ namespace xe {
+ namespace kernel {
+@@ -131,6 +135,12 @@ void KinectView::PublishWebcam(const uint8_t* rgb, int width, int height,
+   }
+   std::lock_guard<std::mutex> lock(mutex_);
+   webcam_status_ = webcam;
++  const bool mirror = cvars::kinect_webcam_preview_mirror;
++  if (mirror) {
++    for (auto& landmark : webcam_status_.landmarks) {
++      landmark[0] = 1.0f - landmark[0];
++    }
++  }
+   if (!Due(webcam_time_) || width <= 0 || height <= 0) {
+     return;
+   }
+@@ -141,8 +151,9 @@ void KinectView::PublishWebcam(const uint8_t* rgb, int width, int height,
+   for (int y = 0; y < webcam_.height; ++y) {
+     const int sy = y * height / webcam_.height;
+     for (int x = 0; x < webcam_.width; ++x, out += 4) {
++      const int sx = x * width / webcam_.width;
+       const uint8_t* p =
+-          rgb + (size_t(sy) * width + x * width / webcam_.width) * 3;
++          rgb + (size_t(sy) * width + (mirror ? width - 1 - sx : sx)) * 3;
+       out[0] = p[0];
+       out[1] = p[1];
+       out[2] = p[2];
+diff --git a/src/xenia/kernel/nui/nui_hud.cc b/src/xenia/kernel/nui/nui_hud.cc
+index a34c053..6b670d8 100644
+--- a/src/xenia/kernel/nui/nui_hud.cc
++++ b/src/xenia/kernel/nui/nui_hud.cc
+@@ -21,6 +21,8 @@
+ #include "xenia/kernel/nui/kinect_camera.h"
+ #include "xenia/kernel/nui/kinect_view.h"
+ 
++DECLARE_bool(log_kinect);
++
+ DEFINE_path(kinect_skeleton_log, "",
+             "Write the skeletons a Kinect title tracks, every frame it hands "
+             "them to the system, to this CSV file: each tracked player's "
+@@ -84,6 +86,20 @@ void NuiHud::OnSkeletonFrame(const uint8_t* message, uint32_t size) {
+   for (const Skeleton& skeleton : skeletons_) {
+     tracked += skeleton.state == kTrackingStateTracked;
+   }
++  if (cvars::log_kinect &&
++      frame_time_ - diagnostics_time_ > std::chrono::seconds(10)) {
++    diagnostics_time_ = frame_time_;
++    uint32_t left_state = 0, right_state = 0;
++    for (const Skeleton& skeleton : skeletons_) {
++      if (skeleton.state == kTrackingStateTracked) {
++        left_state = std::max(left_state, skeleton.joints[kHandLeft].state);
++        right_state = std::max(right_state, skeleton.joints[kHandRight].state);
++      }
++    }
++    XELOGI("Kinect: game tracks {} players; hand states left {}, right {} "
++           "(0 absent, 1 inferred, 2 tracked)",
++           tracked, left_state, right_state);
++  }
+   LogKinectTiming("skeleton", tracked);
+   LogSkeletons();
+   PublishToView();
+diff --git a/src/xenia/kernel/nui/nui_hud.h b/src/xenia/kernel/nui/nui_hud.h
+index 50020ba..68f14f6 100644
+--- a/src/xenia/kernel/nui/nui_hud.h
++++ b/src/xenia/kernel/nui/nui_hud.h
+@@ -59,6 +59,7 @@ class NuiHud {
+   std::mutex mutex_;
+   Skeleton skeletons_[kSkeletonCount] = {};
+   std::chrono::steady_clock::time_point frame_time_;
++  std::chrono::steady_clock::time_point diagnostics_time_;
+   // The cursor's hand and its smoothed position.
+   uint32_t cursor_tracking_id_ = 0;
+   int cursor_hand_ = -1;
+diff --git a/src/xenia/kernel/nui/onnx_model.cc b/src/xenia/kernel/nui/onnx_model.cc
+index bd52f4a..945ae73 100644
+--- a/src/xenia/kernel/nui/onnx_model.cc
++++ b/src/xenia/kernel/nui/onnx_model.cc
+@@ -19,6 +19,8 @@
+ 
+ #if XE_PLATFORM_LINUX
+ #include <dlfcn.h>
++#elif XE_PLATFORM_WIN32
++#include "xenia/base/platform_win.h"
+ #endif
+ 
+ #include "third_party/onnxruntime/onnxruntime_c_api.h"
+@@ -61,6 +63,7 @@ const OrtApi* LoadRuntime(const std::filesystem::path& library_path,
+     return runtime.api;
+   }
+   runtime_tried = true;
++#if XE_PLATFORM_LINUX || XE_PLATFORM_WIN32
+ #if XE_PLATFORM_LINUX
+   std::vector<std::string> candidates;
+   if (!library_path.empty()) {
+@@ -85,11 +88,51 @@ const OrtApi* LoadRuntime(const std::filesystem::path& library_path,
+   }
+   auto get_api_base = reinterpret_cast<const OrtApiBase*(ORT_API_CALL*)()>(
+       dlsym(library, "OrtGetApiBase"));
++#else
++  std::vector<std::filesystem::path> candidates;
++  if (!library_path.empty()) {
++    candidates.push_back(library_path);
++  }
++  candidates.push_back(model_dir / L"onnxruntime.dll");
++  HMODULE library = nullptr;
++  for (const auto& candidate : candidates) {
++    std::error_code error;
++    const auto absolute = std::filesystem::absolute(candidate, error);
++    if (error) {
++      continue;
++    }
++    // Resolve dependencies beside the selected DLL and in trusted default
++    // directories, never through the current working directory or PATH.
++    library = LoadLibraryExW(absolute.c_str(), nullptr,
++                             LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR |
++                                 LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
++    if (library) {
++      XELOGI("Kinect: loaded ONNX Runtime from {}",
++             xe::strip_pii(xe::path_to_utf8(absolute)));
++      break;
++    }
++    const auto load_error = GetLastError();
++    XELOGW("Kinect: can't load ONNX Runtime from {} (Windows error {})",
++           xe::strip_pii(xe::path_to_utf8(absolute)), load_error);
++  }
++  if (!library) {
++    XELOGW("Kinect: put the matching Windows ONNX Runtime DLLs beside the "
++           "pose models, or set kinect_onnxruntime_path to onnxruntime.dll");
++    return nullptr;
++  }
++  auto get_api_base = reinterpret_cast<const OrtApiBase*(ORT_API_CALL*)()>(
++      GetProcAddress(library, "OrtGetApiBase"));
++#endif
+   const OrtApiBase* base = get_api_base ? get_api_base() : nullptr;
+   const OrtApi* api = base ? base->GetApi(kOrtApiVersion) : nullptr;
+   if (!api) {
+     XELOGW("Kinect: the ONNX Runtime found is too old (version {} needed)",
+            kOrtApiVersion);
++#if XE_PLATFORM_LINUX
++    dlclose(library);
++#else
++    FreeLibrary(library);
++#endif
+     return nullptr;
+   }
+   runtime.api = api;
+@@ -99,10 +142,21 @@ const OrtApi* LoadRuntime(const std::filesystem::path& library_path,
+       Failed(api->CreateCpuMemoryInfo(OrtArenaAllocator, OrtMemTypeDefault,
+                                       &runtime.cpu_memory),
+              "describe CPU memory")) {
++    if (runtime.env) {
++      api->ReleaseEnv(runtime.env);
++      runtime.env = nullptr;
++    }
+     runtime.api = nullptr;
++#if XE_PLATFORM_LINUX
++    dlclose(library);
++#else
++    FreeLibrary(library);
++#endif
+     return nullptr;
+   }
+   Failed(api->DisableTelemetryEvents(runtime.env), "turn telemetry off");
++  // Keep the library loaded for the process lifetime: session destructors
++  // and the shared environment still call its API.
+   return api;
+ #else
+   XELOGW("Kinect: ONNX Runtime isn't supported on this platform yet");
+diff --git a/src/xenia/kernel/nui/webcam_kinect.cc b/src/xenia/kernel/nui/webcam_kinect.cc
+index 2a029d3..7a085cf 100644
+--- a/src/xenia/kernel/nui/webcam_kinect.cc
++++ b/src/xenia/kernel/nui/webcam_kinect.cc
+@@ -97,7 +97,8 @@ DEFINE_path(kinect_webcam_models_path, "",
+             "the kinect folder in Xenia's storage folder.",
+             "Kernel");
+ DEFINE_path(kinect_onnxruntime_path, "",
+-            "ONNX Runtime's library (libonnxruntime.so.1), which the webcam "
++            "ONNX Runtime's library (onnxruntime.dll on Windows, "
++            "libonnxruntime.so.1 on Linux), which the webcam "
+             "Kinect needs. Empty looks beside the pose models, then in the "
+             "system's libraries.",
+             "Kernel");
+@@ -362,7 +363,9 @@ class SdlCameraSource : public FrameSource {
+     // cutting its sides or top and bottom off, so the mode of the shape of
+     // the largest one, which is the whole sensor, sees most of the player.
+     // Of those, the one nearest 640x480 at 25 frames a second or more,
+-    // uncompressed if there's a choice; SDL converts it to RGB.
++    // uncompressed if there's a choice. Capture the native format and convert
++    // it explicitly below, rather than asking SDL to negotiate a different
++    // native media type just to return RGB.
+     SDL_CameraSpec spec = {};
+     int formats = 0;
+     SDL_CameraSpec** specs = SDL_GetCameraSupportedFormats(chosen, &formats);
+@@ -390,6 +393,17 @@ class SdlCameraSource : public FrameSource {
+       int score = std::abs(s.width * s.height - kWidth * kHeight) / 1000 +
+                   (s.format == SDL_PIXELFORMAT_MJPG ? 50 : 0) +
+                   (whole_sensor ? 0 : 1000) + (fps < 25.0f ? 10000 : 0);
++#if XE_PLATFORM_WIN32
++      // Media Foundation RGB types may be bottom-up. Prefer top-down native
++      // YUV modes to avoid its RGB stride/copy path, then convert with SDL.
++      const bool native_yuv = s.format == SDL_PIXELFORMAT_YUY2 ||
++                              s.format == SDL_PIXELFORMAT_UYVY ||
++                              s.format == SDL_PIXELFORMAT_NV12 ||
++                              s.format == SDL_PIXELFORMAT_IYUV;
++      if (!native_yuv) {
++        score += 20000;
++      }
++#endif
+       if (score < best_score) {
+         best_score = score;
+         spec = s;
+@@ -402,14 +416,18 @@ class SdlCameraSource : public FrameSource {
+       const float aspect = float(spec.width) / float(spec.height);
+       field_fraction_ =
+           sensor_aspect > 0.0f ? std::min(1.0f, aspect / sensor_aspect) : 1.0f;
+-      spec.format = SDL_PIXELFORMAT_RGB24;
+-      spec.colorspace = SDL_COLORSPACE_SRGB;
+     }
+     camera_ = SDL_OpenCamera(chosen, chose_spec ? &spec : nullptr);
+     if (!camera_) {
+       XELOGW("Kinect: can't open the webcam {}: {}", name_, SDL_GetError());
+       return false;
+     }
++    SDL_CameraSpec actual = {};
++    if (SDL_GetCameraFormat(camera_, &actual)) {
++      XELOGI("Kinect: webcam capture format {} at {}x{}, {}/{} fps",
++             SDL_GetPixelFormatName(actual.format), actual.width, actual.height,
++             actual.framerate_numerator, actual.framerate_denominator);
++    }
+     if (chose_spec) {
+       XELOGI(
+           "Kinect: a webcam stands in for the Kinect: {}, {}x{}, {:.0f}% of "
+@@ -455,6 +473,14 @@ class SdlCameraSource : public FrameSource {
+         rgb = SDL_ConvertSurface(newest, SDL_PIXELFORMAT_RGB24);
+         ok = rgb != nullptr;
+       }
++      if (ok) {
++        if (!rgb->pixels || rgb->w <= 0 || rgb->h <= 0 ||
++            std::abs(rgb->pitch) < rgb->w * 3) {
++          XELOGW("Kinect: invalid RGB webcam frame ({}x{}, pitch {})",
++                 rgb->w, rgb->h, rgb->pitch);
++          ok = false;
++        }
++      }
+       if (ok) {
+         frame.width = rgb->w;
+         frame.height = rgb->h;
+@@ -464,9 +490,9 @@ class SdlCameraSource : public FrameSource {
+                       static_cast<const uint8_t*>(rgb->pixels) + y * rgb->pitch,
+                       size_t(rgb->w) * 3);
+         }
+-        if (rgb != newest) {
+-          SDL_DestroySurface(rgb);
+-        }
++      }
++      if (rgb && rgb != newest) {
++        SDL_DestroySurface(rgb);
+       }
+       SDL_ReleaseCameraFrame(camera_, newest);
+       return ok;
+@@ -791,6 +817,12 @@ class KinectCameraWebcam : public KinectCamera {
+             "the pose taking {:.1f} ms",
+             frames / seconds, frames ? found * 100 / frames : 0,
+             frames ? pose_seconds * 1000.0 / frames : 0.0);
++        if (seen) {
++          XELOGI("Kinect: webcam wrist visibility left {:.2f}, right {:.2f}; "
++                 "legs visible {}",
++                 pose.visibility[L::kWristLeft],
++                 pose.visibility[L::kWristRight], placed && placement.legs_seen);
++        }
+         report = now;
+         frames = found = 0;
+         pose_seconds = 0.0;
+diff --git a/tools/kinect/convert_pose_models.py b/tools/kinect/convert_pose_models.py
+index b16cede..bbf911f 100644
+--- a/tools/kinect/convert_pose_models.py
++++ b/tools/kinect/convert_pose_models.py
+@@ -24,7 +24,14 @@ import zipfile
+ import numpy as np
+ import onnx
+ import tflite
+-from ai_edge_litert.interpreter import Interpreter, OpResolverType
++try:
++    from ai_edge_litert.interpreter import Interpreter, OpResolverType
++except ModuleNotFoundError as error:
++    if error.name not in ("ai_edge_litert", "ai_edge_litert.interpreter"):
++        raise
++    # TensorFlow supplies the same TFLite interpreter on Windows, where
++    # LiteRT wheels may not be available for the installed Python version.
++    from tensorflow.lite.python.interpreter import Interpreter, OpResolverType
+ from onnx import TensorProto, helper, numpy_helper
+ 
+ OPSET = 13

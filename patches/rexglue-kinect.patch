@@ -1,0 +1,614 @@
+diff --git a/include/rex/xenos/fetch.h b/include/rex/xenos/fetch.h
+index d8221c6..10a2aad 100644
+--- a/include/rex/xenos/fetch.h
++++ b/include/rex/xenos/fetch.h
+@@ -194,6 +194,9 @@ constexpr u32 kTextureSubresourceAlignmentBytes = 1 << kTextureSubresourceAlignm
+ 
+ constexpr u32 kTexture1DMaxWidthLog2 = 24;
+ constexpr u32 kTexture1DMaxWidth = 1 << kTexture1DMaxWidthLog2;
++// Wide linear lookup textures are materialized in 8192-wide rows. Keep in
++// sync with texture-cache dimensions and SPIR-V coordinate remapping.
++constexpr u32 kTexture1DWideMaxRows = 128;
+ constexpr u32 kTexture2DCubeMaxWidthHeightLog2 = 13;
+ constexpr u32 kTexture2DCubeMaxWidthHeight = 1 << kTexture2DCubeMaxWidthHeightLog2;
+ constexpr u32 kTexture2DMaxStackDepthLog2 = 6;
+diff --git a/include/rex/xenos/state.h b/include/rex/xenos/state.h
+index da629a4..33813b5 100644
+--- a/include/rex/xenos/state.h
++++ b/include/rex/xenos/state.h
+@@ -332,7 +332,8 @@ constexpr u32 kMaxResolveSize = (1 << kResolveSizeBits) - kResolveAlignmentPixel
+ enum class CopyCommand : u32 {
+   kRaw = 0,
+   kConvert = 1,
+-  kConstantOne = 2,
++  kConvertTo1111 = 2,
++  kConstantOne = kConvertTo1111,  // Older name kept for source compatibility.
+   kNull = 3,
+ };
+ 
+diff --git a/src/gpu/xenos/draw_state.cpp b/src/gpu/xenos/draw_state.cpp
+index 4adfe1c..c25d467 100644
+--- a/src/gpu/xenos/draw_state.cpp
++++ b/src/gpu/xenos/draw_state.cpp
+@@ -524,20 +524,84 @@ const ResolveCopyShaderTraits
+         {"Resolve Copy Full 32bpp", true, 2, 4, 5, 3},
+         {"Resolve Copy Full 64bpp", true, 2, 4, 5, 3},
+         {"Resolve Copy Full 128bpp", true, 2, 4, 4, 3},
++        {"Resolve Copy DXT3A as 1111", true, 2, 4, 8, 3},
+ };
+ 
++// Kinect submits rectangle lists with a larger interleaved vertex buffer.
++// Read the actual floating-point position attribute selected by the shader,
++// rather than assuming D3D's special six-dword resolve buffer. Adapted from
++// Xenia GetResolveDrawBounds (BSD-3-Clause).
++static bool GetResolveDrawBounds(const xenos::RegisterFile& regs, IPhysicalMemory& memory,
++                                 const Shader* shader, f32 half_pixel_offset, i32& x0, i32& y0,
++                                 i32& x1, i32& y1) {
++  if (!shader || !shader->IsUcodeAnalyzed())
++    return false;
++  const auto draw = regs.Get<xenos::reg::VGT_DRAW_INITIATOR>();
++  if (draw.prim_type != xenos::PrimitiveType::kRectangleList ||
++      draw.source_select != xenos::SourceSelect::kAutoIndex || !draw.num_indices)
++    return false;
++  const Shader::VertexBinding* binding = nullptr;
++  const ParsedVertexFetchInstruction::Attributes* position = nullptr;
++  for (const auto& candidate : shader->GetVertexBindings()) {
++    for (const auto& attribute : candidate.attributes) {
++      const auto format = attribute.fetch_instr.attributes.data_format;
++      if (format == xenos::VertexFormat::k_32_32_FLOAT ||
++          format == xenos::VertexFormat::k_32_32_32_FLOAT ||
++          format == xenos::VertexFormat::k_32_32_32_32_FLOAT) {
++        binding = &candidate;
++        position = &attribute.fetch_instr.attributes;
++        break;
++      }
++    }
++    if (position)
++      break;
++  }
++  if (!position || position->offset < 0)
++    return false;
++  const auto fetch = regs.GetVertexFetch(binding->fetch_constant);
++  if (fetch.type != xenos::FetchConstantType::kVertex)
++    return false;
++  const u32 first = regs.Get<xenos::reg::VGT_INDX_OFFSET>().indx_offset;
++  const u64 last = u64(first) + draw.num_indices - 1;
++  const u64 extent = last * binding->stride_words + u32(position->offset) + 2;
++  if (extent > fetch.size)
++    return false;
++  const auto* vertices =
++      GetPhysicalForRead<f32>(memory, fetch.address * sizeof(u32), size_t(extent) * sizeof(f32));
++  if (!vertices)
++    return false;
++  x0 = y0 = INT32_MAX;
++  x1 = y1 = INT32_MIN;
++  for (u64 index = first; index <= last; ++index) {
++    const auto* vertex = vertices + index * binding->stride_words + position->offset;
++    const f32 x_float = xenos::GPUSwap(vertex[0], fetch.endian) + half_pixel_offset;
++    const f32 y_float = xenos::GPUSwap(vertex[1], fetch.endian) + half_pixel_offset;
++    if (!std::isfinite(x_float) || !std::isfinite(y_float))
++      return false;
++    const i32 x = gpu::FloatToD3D11Fixed16p8(x_float);
++    const i32 y = gpu::FloatToD3D11Fixed16p8(y_float);
++    x0 = std::min(x0, x);
++    y0 = std::min(y0, y);
++    x1 = std::max(x1, x);
++    y1 = std::max(y1, y);
++  }
++  return true;
++}
++
+ bool GetResolveInfo(const XenosSettings& settings, const xenos::RegisterFile& regs,
+                     IPhysicalMemory& memory, u32 draw_resolution_scale_x,
+                     u32 draw_resolution_scale_y, bool fixed_rg16_truncated_to_minus_1_to_1,
+-                    bool fixed_rgba16_truncated_to_minus_1_to_1, ResolveRequest& info_out) {
++                    bool fixed_rgba16_truncated_to_minus_1_to_1, ResolveRequest& info_out,
++                    const Shader* vertex_shader) {
+   info_out.coordinate_info.packed = 0;
+   info_out.height_div_8 = 0;
+ 
+   auto rb_copy_control = regs.Get<xenos::reg::RB_COPY_CONTROL>();
+   info_out.rb_copy_control = rb_copy_control;
+ 
++  const bool convert_to_1111 = rb_copy_control.copy_command == xenos::CopyCommand::kConvertTo1111;
+   if (rb_copy_control.copy_command != xenos::CopyCommand::kRaw &&
+-      rb_copy_control.copy_command != xenos::CopyCommand::kConvert) {
++      rb_copy_control.copy_command != xenos::CopyCommand::kConvert && !convert_to_1111) {
+     REXGPU_ERROR(
+         "Unsupported resolve copy command {}. Report the title to ReXGlue "
+         "developers",
+@@ -546,32 +610,32 @@ bool GetResolveInfo(const XenosSettings& settings, const xenos::RegisterFile& re
+     return false;
+   }
+ 
+-  xenos::VertexFetch fetch = regs.GetVertexFetch(0);
+-  if (fetch.type != xenos::FetchConstantType::kVertex || fetch.size != 3 * 2) {
+-    REXGPU_ERROR("Unsupported resolve vertex buffer format");
+-    REX_ASSERT_ALWAYS();
+-    return false;
+-  }
+-  const f32* vertices_guest =
+-      GetPhysicalForRead<f32>(memory, fetch.address * sizeof(u32), 6 * sizeof(f32));
+-  if (!vertices_guest) {
+-    REXGPU_ERROR("Resolve vertex buffer is outside physical memory");
+-    return false;
+-  }
+   f32 half_pixel_offset =
+       regs.Get<xenos::reg::PA_SU_VTX_CNTL>().pix_center == xenos::PixelCenter::kD3DZero ? 0.5f
+                                                                                         : 0.0f;
+-  i32 vertices_fixed[6];
+-  for (size_t i = 0; i < rex::CountOf(vertices_fixed); ++i) {
+-    vertices_fixed[i] = gpu::FloatToD3D11Fixed16p8(xenos::GPUSwap(vertices_guest[i], fetch.endian) +
+-                                                   half_pixel_offset);
+-  }
+-  // Inclusive.
+-  i32 x0 = std::min(std::min(vertices_fixed[0], vertices_fixed[2]), vertices_fixed[4]);
+-  i32 y0 = std::min(std::min(vertices_fixed[1], vertices_fixed[3]), vertices_fixed[5]);
+-  // Exclusive.
+-  i32 x1 = std::max(std::max(vertices_fixed[0], vertices_fixed[2]), vertices_fixed[4]);
+-  i32 y1 = std::max(std::max(vertices_fixed[1], vertices_fixed[3]), vertices_fixed[5]);
++  i32 x0, y0, x1, y1;
++  const auto fetch = regs.GetVertexFetch(0);
++  if (fetch.type == xenos::FetchConstantType::kVertex && fetch.size == 3 * 2) {
++    const f32* vertices_guest =
++        GetPhysicalForRead<f32>(memory, fetch.address * sizeof(u32), 6 * sizeof(f32));
++    if (!vertices_guest)
++      return false;
++    i32 vertices_fixed[6];
++    for (size_t i = 0; i < rex::CountOf(vertices_fixed); ++i) {
++      vertices_fixed[i] = gpu::FloatToD3D11Fixed16p8(
++          xenos::GPUSwap(vertices_guest[i], fetch.endian) + half_pixel_offset);
++    }
++    // Inclusive.
++    x0 = std::min(std::min(vertices_fixed[0], vertices_fixed[2]), vertices_fixed[4]);
++    y0 = std::min(std::min(vertices_fixed[1], vertices_fixed[3]), vertices_fixed[5]);
++    // Exclusive.
++    x1 = std::max(std::max(vertices_fixed[0], vertices_fixed[2]), vertices_fixed[4]);
++    y1 = std::max(std::max(vertices_fixed[1], vertices_fixed[3]), vertices_fixed[5]);
++  } else if (!GetResolveDrawBounds(regs, memory, vertex_shader, half_pixel_offset, x0, y0, x1,
++                                   y1)) {
++    REXGPU_ERROR("Unsupported resolve vertex buffer format");
++    return false;
++  }
+   // Top left includes 0.5, so 0.128 covers pixel 0 and 0.129 does not.
+   x0 = (x0 + 127) >> 8;
+   y0 = (y0 + 127) >> 8;
+@@ -683,6 +747,30 @@ bool GetResolveInfo(const XenosSettings& settings, const xenos::RegisterFile& re
+     }
+   }
+ 
++  // Command 2 compares the masked reference against each RGBA8 component,
++  // packing four comparison results per pixel into 4x4, 64-bit texture blocks.
++  // Ported from Xenia draw_util / resolve_dxt3aas1111 (BSD-3-Clause).
++  if (convert_to_1111) {
++    if (is_depth || dest_format != xenos::TextureFormat::k_DXT3A_AS_1_1_1_1 ||
++        rb_copy_dest_info.copy_dest_array ||
++        rb_surface_info.msaa_samples != xenos::MSAASamples::k1X || draw_resolution_scale_x != 1 ||
++        draw_resolution_scale_y != 1 || !xenos::IsSingleCopySampleSelected(sample_select)) {
++      REXGPU_ERROR("Unsupported command 2 destination, samples or resolution scale");
++      return false;
++    }
++    const auto source_format =
++        regs.Get<xenos::reg::RB_COLOR_INFO>(
++                xenos::reg::RB_COLOR_INFO::kRTRegisterIndices[rb_copy_control.copy_src_select])
++            .color_format;
++    if (source_format != xenos::ColorRenderTargetFormat::k_8_8_8_8 &&
++        source_format != xenos::ColorRenderTargetFormat::k_8_8_8_8_GAMMA) {
++      REXGPU_ERROR("Unsupported command 2 source format {}", static_cast<u32>(source_format));
++      return false;
++    }
++  }
++  info_out.rb_copy_func = regs[std::to_underlying(xenos::Register::RB_COPY_FUNC)];
++  info_out.rb_copy_ref = regs[std::to_underlying(xenos::Register::RB_COPY_REF)];
++  info_out.rb_copy_mask = regs[std::to_underlying(xenos::Register::RB_COPY_MASK)];
+   u32 rb_copy_dest_base = regs[std::to_underlying(xenos::Register::RB_COPY_DEST_BASE)];
+   u32 copy_dest_base_adjusted = rb_copy_dest_base;
+   u32 copy_dest_extent_start, copy_dest_extent_end;
+@@ -695,8 +783,9 @@ bool GetResolveInfo(const XenosSettings& settings, const xenos::RegisterFile& re
+       (rb_copy_dest_pitch.copy_dest_height + (xenos::kTextureTileWidthHeight - 1)) >>
+       xenos::kTextureTileWidthHeightLog2;
+   const xenos::FormatInfo& dest_format_info = *xenos::FormatInfo::Get(dest_format);
+-  if (is_depth || dest_format_info.type == xenos::FormatType::kResolvable) {
+-    u32 bpp_log2 = rex::log2_floor(dest_format_info.bits_per_pixel >> 3);
++  if (convert_to_1111 || is_depth || dest_format_info.type == xenos::FormatType::kResolvable) {
++    const u32 block_shift = convert_to_1111 ? 2 : 0;
++    u32 bpp_log2 = convert_to_1111 ? 3 : rex::log2_floor(dest_format_info.bits_per_pixel >> 3);
+     u32 dest_base_relative_x_mask =
+         (UINT32_C(1) << xenos::GetTextureTiledXBaseGranularityLog2(
+              static_cast<bool>(rb_copy_dest_info.copy_dest_array), bpp_log2)) -
+@@ -706,8 +795,8 @@ bool GetResolveInfo(const XenosSettings& settings, const xenos::RegisterFile& re
+              static_cast<bool>(rb_copy_dest_info.copy_dest_array), bpp_log2)) -
+         1;
+     u32 dest_addr_base = rb_copy_dest_base;
+-    u32 dest_addr_x0 = static_cast<u32>(x0);
+-    u32 dest_addr_y0 = static_cast<u32>(y0);
++    u32 dest_addr_x0 = static_cast<u32>(x0) >> block_shift;
++    u32 dest_addr_y0 = static_cast<u32>(y0) >> block_shift;
+     if (!rb_copy_dest_info.copy_dest_array) {
+       u32 dest_macro_tile_bytes_log2 = 2 * xenos::kTextureTileWidthHeightLog2 + bpp_log2;
+       u32 dest_macro_phase = (rb_copy_dest_base & (xenos::kTextureSubresourceAlignmentBytes - 1)) >>
+@@ -715,13 +804,15 @@ bool GetResolveInfo(const XenosSettings& settings, const xenos::RegisterFile& re
+       dest_addr_base -= dest_macro_phase << dest_macro_tile_bytes_log2;
+       dest_addr_x0 += dest_macro_phase << xenos::kTextureTileWidthHeightLog2;
+     }
+-    u32 dest_addr_x1 = dest_addr_x0 + static_cast<u32>(x1 - x0);
+-    u32 dest_addr_y1 = dest_addr_y0 + static_cast<u32>(y1 - y0);
++    u32 dest_addr_x1 = dest_addr_x0 + (static_cast<u32>(x1 - x0) >> block_shift);
++    u32 dest_addr_y1 = dest_addr_y0 + (static_cast<u32>(y1 - y0) >> block_shift);
+     copy_dest_base_adjusted = dest_addr_base;
+     info_out.copy_dest_coordinate_info.offset_x_div_8 =
+-        (dest_addr_x0 & dest_base_relative_x_mask) >> xenos::kResolveAlignmentPixelsLog2;
++        ((dest_addr_x0 & dest_base_relative_x_mask) << block_shift) >>
++        xenos::kResolveAlignmentPixelsLog2;
+     info_out.copy_dest_coordinate_info.offset_y_div_8 =
+-        (dest_addr_y0 & dest_base_relative_y_mask) >> xenos::kResolveAlignmentPixelsLog2;
++        ((dest_addr_y0 & dest_base_relative_y_mask) << block_shift) >>
++        xenos::kResolveAlignmentPixelsLog2;
+     u32 dest_base_x = dest_addr_x0 & ~dest_base_relative_x_mask;
+     u32 dest_base_y = dest_addr_y0 & ~dest_base_relative_y_mask;
+     if (rb_copy_dest_info.copy_dest_array) {
+@@ -857,12 +948,14 @@ ResolveCopyShaderIndex ResolveRequest::GetCopyShader(u32 draw_resolution_scale_x
+   bool is_depth = IsCopyingDepth();
+   ResolveEDRAMLayout edram_info = is_depth ? depth_edram_info : color_edram_info;
+   bool source_is_64bpp = !is_depth && color_edram_info.format_is_64bpp != 0;
+-  if (is_depth ||
+-      (!copy_dest_info.copy_dest_exp_bias &&
+-       xenos::IsSingleCopySampleSelected(copy_dest_coordinate_info.copy_sample_select) &&
+-       xenos::IsColorResolveFormatBitwiseEquivalent(
+-           static_cast<xenos::ColorRenderTargetFormat>(color_edram_info.format),
+-           static_cast<xenos::ColorFormat>(copy_dest_info.copy_dest_format)))) {
++  if (rb_copy_control.copy_command == xenos::CopyCommand::kConvertTo1111) {
++    shader = ResolveCopyShaderIndex::kDXT3AAs1111;
++  } else if (is_depth ||
++             (!copy_dest_info.copy_dest_exp_bias &&
++              xenos::IsSingleCopySampleSelected(copy_dest_coordinate_info.copy_sample_select) &&
++              xenos::IsColorResolveFormatBitwiseEquivalent(
++                  static_cast<xenos::ColorRenderTargetFormat>(color_edram_info.format),
++                  static_cast<xenos::ColorFormat>(copy_dest_info.copy_dest_format)))) {
+     if (edram_info.msaa_samples >= xenos::MSAASamples::k4X) {
+       shader = source_is_64bpp ? ResolveCopyShaderIndex::kFast64bpp4xMSAA
+                                : ResolveCopyShaderIndex::kFast32bpp4xMSAA;
+@@ -899,6 +992,9 @@ ResolveCopyShaderIndex ResolveRequest::GetCopyShader(u32 draw_resolution_scale_x
+   constants_out.dest_relative.dest_info = copy_dest_info;
+   constants_out.dest_relative.dest_coordinate_info = copy_dest_coordinate_info;
+   constants_out.dest_base = copy_dest_base;
++  constants_out.copy_func = rb_copy_func;
++  constants_out.copy_ref = rb_copy_ref;
++  constants_out.copy_mask = rb_copy_mask;
+ 
+   if (shader != ResolveCopyShaderIndex::kUnknown) {
+     u32 width = (coordinate_info.width_div_8 << xenos::kResolveAlignmentPixelsLog2) *
+diff --git a/src/gpu/xenos/draw_state.h b/src/gpu/xenos/draw_state.h
+index 2006f61..141b20d 100644
+--- a/src/gpu/xenos/draw_state.h
++++ b/src/gpu/xenos/draw_state.h
+@@ -376,9 +376,9 @@ union ResolveCopyDestCoordinates {
+   struct {
+     /** Range 0...16384/32. */
+     u32 pitch_aligned_div_32 : xenos::kTexture2DCubeMaxWidthHeightLog2 + 2 -
+-                               xenos::kTextureTileWidthHeightLog2;
++        xenos::kTextureTileWidthHeightLog2;
+     u32 height_aligned_div_32 : xenos::kTexture2DCubeMaxWidthHeightLog2 + 2 -
+-                                xenos::kTextureTileWidthHeightLog2;
++        xenos::kTextureTileWidthHeightLog2;
+ 
+     /** Up to the maximum period of the texture tiled address function, 128x128 for 2D 1bpb. */
+     u32 offset_x_div_8 : 7 - xenos::kResolveAlignmentPixelsLog2;
+@@ -401,6 +401,7 @@ enum class ResolveCopyShaderIndex : u8 {
+   kFull32bpp,
+   kFull64bpp,
+   kFull128bpp,
++  kDXT3AAs1111,
+ 
+   kCount,
+   kUnknown = kCount,
+@@ -438,6 +439,7 @@ struct REX_GPU_XENOS_API ResolveCopyShaderConstants {
+   };
+   DestRelative dest_relative;
+   u32 dest_base;
++  u32 copy_func, copy_ref, copy_mask;
+ };
+ 
+ struct REX_GPU_XENOS_API ResolveClearShaderConstants {
+@@ -452,6 +454,7 @@ struct REX_GPU_XENOS_API ResolveClearShaderConstants {
+ 
+ struct REX_GPU_XENOS_API ResolveRequest {
+   xenos::reg::RB_COPY_CONTROL rb_copy_control;
++  u32 rb_copy_func = 0, rb_copy_ref = 0, rb_copy_mask = 0;
+ 
+   /** Set up when copying or clearing depth, along with depth_original_base. */
+   ResolveEDRAMLayout depth_edram_info;
+@@ -599,6 +602,7 @@ REX_GPU_XENOS_API bool GetResolveInfo(const XenosSettings& settings,
+                                       u32 draw_resolution_scale_x, u32 draw_resolution_scale_y,
+                                       bool fixed_rg16_truncated_to_minus_1_to_1,
+                                       bool fixed_rgba16_truncated_to_minus_1_to_1,
+-                                      ResolveRequest& info_out);
++                                      ResolveRequest& info_out,
++                                      const Shader* vertex_shader = nullptr);
+ 
+ }  // namespace rex::gpu::draw_state
+diff --git a/src/gpu/xenos/pipeline/shader/shader.h b/src/gpu/xenos/pipeline/shader/shader.h
+index c5dc5ea..001c10e 100644
+--- a/src/gpu/xenos/pipeline/shader/shader.h
++++ b/src/gpu/xenos/pipeline/shader/shader.h
+@@ -701,6 +701,7 @@ class REX_GPU_XENOS_API Shader : public rex::NonCopyable {
+   const std::string& GetUcodeDisassembly() const { return ucode_disassembly_; }
+ 
+   const std::vector<TextureBinding>& GetTextureBindings() const { return texture_bindings_; }
++  const std::vector<VertexBinding>& GetVertexBindings() const { return vertex_bindings_; }
+ 
+   const ConstantRegisterMap& GetConstantRegisterMap() const { return constant_register_map_; }
+ 
+diff --git a/src/gpu/xenos/pipeline/shader/spirv_translator_fetch.cpp b/src/gpu/xenos/pipeline/shader/spirv_translator_fetch.cpp
+index d06b009..bba5581 100644
+--- a/src/gpu/xenos/pipeline/shader/spirv_translator_fetch.cpp
++++ b/src/gpu/xenos/pipeline/shader/spirv_translator_fetch.cpp
+@@ -625,7 +625,7 @@ void SPIRVShaderTranslator::ProcessTextureFetchInstruction(
+       }
+     }
+ 
+-    u32 size_needed_components = 0b000;
++    u32 size_needed_components = instr.dimension == xenos::FetchOpDimension::k1D ? 1 : 0;
+     bool data_is_3d_needed = false;
+     if (instr.opcode == xenos::ucode::FetchOpcode::kGetTextureWeights) {
+       if (!instr.attributes.unnormalized_coordinates) {
+@@ -694,6 +694,7 @@ void SPIRVShaderTranslator::ProcessTextureFetchInstruction(
+           builder_->makeUintConstant(static_cast<unsigned int>(xenos::DataDimension::k3D)));
+     }
+     spv::Id size[3] = {};
++    spv::Id size_1d_width_minus_1_uint = spv::NoResult;
+     if (size_needed_components) {
+       id_vector_temp_.clear();
+       id_vector_temp_.push_back(const_int_0_);
+@@ -711,6 +712,7 @@ void SPIRVShaderTranslator::ProcessTextureFetchInstruction(
+             size[0] = builder_->createTriOp(
+                 spv::OpBitFieldUExtract, type_uint, fetch_constant_word_2, const_uint_0_,
+                 builder_->makeUintConstant(xenos::kTexture1DMaxWidthLog2));
++            size_1d_width_minus_1_uint = size[0];
+           }
+           REX_ASSERT((size_needed_components & 0b110) == 0);
+         } break;
+@@ -808,6 +810,7 @@ void SPIRVShaderTranslator::ProcessTextureFetchInstruction(
+       rex::bit_scan_forward(coordinates_needed_components, &coordinate_component_index);
+       coordinates[coordinate_component_index] = coordinates_operand;
+     }
++    const spv::Id coordinate_x_original = coordinates[0];
+     spv::Id texture_resolution_scaled = spv::NoResult;
+     u32 revert_resolution_scale_axes = static_cast<u32>(draw_resolution_scale_x_ > 1) |
+                                        (static_cast<u32>(draw_resolution_scale_y_ > 1) << 1);
+@@ -922,6 +925,104 @@ void SPIRVShaderTranslator::ProcessTextureFetchInstruction(
+           }
+         }
+       }
++      // Handle wide 1D textures (> 8192 wide) mapped to 2D grids.
++      if (instr.dimension == xenos::FetchOpDimension::k1D &&
++          size_1d_width_minus_1_uint != spv::NoResult) {
++        // Check if the fetch constant's actual dimension is k1D (word 5, bits
++        // 9-10). If not, skip wide 1D handling as size bits differ per
++        // dimension.
++        id_vector_temp_.clear();
++        id_vector_temp_.push_back(const_int_0_);
++        id_vector_temp_.push_back(
++            builder_->makeIntConstant(int((fetch_constant_word_0_index + 5) >> 2)));
++        id_vector_temp_.push_back(
++            builder_->makeIntConstant(int((fetch_constant_word_0_index + 5) & 3)));
++        spv::Id fetch_constant_word_5_for_1d = builder_->createLoad(
++            builder_->createAccessChain(spv::StorageClassUniform, uniform_fetch_constants_,
++                                        id_vector_temp_),
++            spv::NoPrecision);
++        spv::Id data_dimension_1d =
++            builder_->createTriOp(spv::OpBitFieldUExtract, type_uint, fetch_constant_word_5_for_1d,
++                                  builder_->makeUintConstant(9), builder_->makeUintConstant(2));
++        spv::Id is_actually_1d = builder_->createBinOp(
++            spv::OpIEqual, type_bool, data_dimension_1d,
++            builder_->makeUintConstant(static_cast<unsigned int>(xenos::DataDimension::k1D)));
++
++        // Check if wide (> 8192) - only valid if dimension is actually 1D.
++        spv::Id max_width_minus_1 =
++            builder_->makeUintConstant(xenos::kTexture2DCubeMaxWidthHeight - 1);
++        spv::Id is_wide = builder_->createBinOp(spv::OpUGreaterThan, type_bool,
++                                                size_1d_width_minus_1_uint, max_width_minus_1);
++        spv::Id is_wide_1d =
++            builder_->createBinOp(spv::OpLogicalAnd, type_bool, is_actually_1d, is_wide);
++
++        // Only apply remapping if actually 1D and wide.
++        SPIRVBuilder::IfBuilder if_wide_1d(is_wide_1d, spv::SelectionControlDontFlattenMask,
++                                           *builder_);
++        spv::Id coord_x_wide, coord_y_wide;
++        {
++          // original_width = width_minus_1 + 1
++          spv::Id original_width_float = builder_->createUnaryOp(
++              spv::OpConvertUToF, type_float,
++              builder_->createBinOp(spv::OpIAdd, type_uint, size_1d_width_minus_1_uint,
++                                    builder_->makeUintConstant(1)));
++
++          spv::Id row_width_float =
++              builder_->makeFloatConstant(float(xenos::kTexture2DCubeMaxWidthHeight));
++
++          // num_rows = min(ceil(original_width / row_width), row cap)
++          // The cap matches the texture cache's materialized row cap for
++          // index-space widths far larger than the real data.
++          spv::Id num_rows = builder_->CreateBinBuiltinCall(
++              type_float, ext_inst_glsl_std_450_, GLSLstd450NMin,
++              builder_->CreateUnaryBuiltinCall(
++                  type_float, ext_inst_glsl_std_450_, GLSLstd450Ceil,
++                  builder_->CreateNoContractionBinOp(spv::OpFDiv, type_float, original_width_float,
++                                                     row_width_float)),
++              builder_->makeFloatConstant(float(xenos::kTexture1DWideMaxRows)));
++
++          // linear_x = original coordinate in texels + offset.
++          spv::Id linear_x = coordinate_x_original;
++          if (!instr.attributes.unnormalized_coordinates) {
++            linear_x = builder_->CreateNoContractionBinOp(spv::OpFMul, type_float, linear_x,
++                                                          original_width_float);
++          }
++          if (offset_values[0]) {
++            linear_x = builder_->CreateNoContractionBinOp(
++                spv::OpFAdd, type_float, linear_x, builder_->makeFloatConstant(offset_values[0]));
++          }
++
++          // row_index = floor(linear_x / row_width)
++          spv::Id row_index = builder_->CreateUnaryBuiltinCall(
++              type_float, ext_inst_glsl_std_450_, GLSLstd450Floor,
++              builder_->CreateNoContractionBinOp(spv::OpFDiv, type_float, linear_x,
++                                                 row_width_float));
++
++          // x_in_row = linear_x - row_index * row_width
++          spv::Id x_in_row = builder_->CreateNoContractionBinOp(
++              spv::OpFSub, type_float, linear_x,
++              builder_->CreateNoContractionBinOp(spv::OpFMul, type_float, row_index,
++                                                 row_width_float));
++
++          // coord_2d.x = x_in_row / row_width (normalized)
++          coord_x_wide = builder_->CreateNoContractionBinOp(spv::OpFDiv, type_float, x_in_row,
++                                                            row_width_float);
++
++          // coord_2d.y = (row_index + 0.5) / num_rows (normalized) - sample at
++          // the center of the row, not its edge. At the edge, linear filtering
++          // would blend 50/50 with the previous row (texels 8192 apart), and
++          // even point sampling could pick the previous row when
++          // (row_index / num_rows) * num_rows rounds to just below row_index.
++          coord_y_wide = builder_->CreateNoContractionBinOp(
++              spv::OpFDiv, type_float,
++              builder_->CreateNoContractionBinOp(spv::OpFAdd, type_float, row_index,
++                                                 builder_->makeFloatConstant(0.5f)),
++              num_rows);
++        }
++        if_wide_1d.MakeEndIf();
++        coordinates[0] = if_wide_1d.CreateMergePhi(coord_x_wide, coordinates[0]);
++        coordinates[1] = if_wide_1d.CreateMergePhi(coord_y_wide, coordinates[1]);
++      }
+       if (instr.dimension == xenos::FetchOpDimension::k3DOrStacked) {
+         spv::Id& z_coordinate_ref = coordinates[2];
+         spv::Id z_offset = offset_values[2] != 0.0f ? builder_->makeFloatConstant(offset_values[2])
+diff --git a/src/gpu/xenos/pipeline/texture/cache.cpp b/src/gpu/xenos/pipeline/texture/cache.cpp
+index d4fc73f..946b7e2 100644
+--- a/src/gpu/xenos/pipeline/texture/cache.cpp
++++ b/src/gpu/xenos/pipeline/texture/cache.cpp
+@@ -767,14 +767,22 @@ void TextureCache::GetTextureKeyFromFetchConstant(const xenos::TextureFetch& fet
+   if (base_page == 0 && mip_page == 0) {
+     return;
+   }
++  u32 pitch = fetch.pitch;
+   if (fetch.dimension == xenos::DataDimension::k1D) {
+     bool is_invalid_1d = false;
+     if (width_minus_1 >= xenos::kTexture2DCubeMaxWidthHeight) {
+-      REXGPU_ERROR(
+-          "1D texture is too wide ({}) and is ignored. Report the title to ReXGlue "
+-          "developers",
+-          width_minus_1 + 1);
+-      is_invalid_1d = true;
++      const u32 row_width = xenos::kTexture2DCubeMaxWidthHeight;
++      const u32 rows = std::min((width_minus_1 + row_width) / row_width,
++                                xenos::kTexture1DWideMaxRows);
++      width_minus_1 = row_width - 1;
++      height_minus_1 = rows - 1;
++      mip_max_level = 0;
++      pitch = row_width >> 5;
++      static bool reported = false;
++      if (!reported) {
++        reported = true;
++        REXGPU_INFO("Kinect wide 1D texture materialized as {}x{} texels", row_width, rows);
++      }
+     }
+     REX_ASSERT(!fetch.tiled);
+     if (fetch.tiled) {
+@@ -801,11 +809,12 @@ void TextureCache::GetTextureKeyFromFetchConstant(const xenos::TextureFetch& fet
+ 
+   key_out.base_page = base_page;
+   key_out.mip_page = mip_page;
+-  key_out.dimension = fetch.dimension;
++  key_out.dimension = fetch.dimension == xenos::DataDimension::k1D && height_minus_1
++      ? xenos::DataDimension::k2DOrStacked : fetch.dimension;
+   key_out.width_minus_1 = width_minus_1;
+   key_out.height_minus_1 = height_minus_1;
+   key_out.depth_or_array_size_minus_1 = depth_or_array_size_minus_1;
+-  key_out.pitch = fetch.pitch;
++  key_out.pitch = pitch;
+   key_out.mip_max_level = mip_max_level;
+   key_out.tiled = fetch.tiled;
+   key_out.packed_mips = fetch.packed_mips;
+diff --git a/src/gpu/xenos/vulkan/command_processor.cpp b/src/gpu/xenos/vulkan/command_processor.cpp
+index b71d83f..abb4017 100644
+--- a/src/gpu/xenos/vulkan/command_processor.cpp
++++ b/src/gpu/xenos/vulkan/command_processor.cpp
+@@ -4118,6 +4118,12 @@ bool VulkanCommandProcessor::IssueDrawMemexportReadbackFastPath(u32 total_size)
+ }
+ 
+ bool VulkanCommandProcessor::IssueCopy() {
++  // Resolve draws bypass normal pipeline translation, but their vertex
++  // bindings are needed to determine Kinect's rectangle-list bounds.
++  if (active_vertex_shader_ && !active_vertex_shader_->IsUcodeAnalyzed()) {
++    string::StringBuffer disassembly;
++    active_vertex_shader_->AnalyzeUcode(disassembly, {});
++  }
+ #if REXGPU_FINE_GRAINED_DRAW_SCOPES
+   REX_PROFILE_SCOPE("gpu");
+ #endif  // REXGPU_FINE_GRAINED_DRAW_SCOPES
+diff --git a/src/gpu/xenos/vulkan/render_target_cache.cpp b/src/gpu/xenos/vulkan/render_target_cache.cpp
+index 70f41d4..58487fc 100644
+--- a/src/gpu/xenos/vulkan/render_target_cache.cpp
++++ b/src/gpu/xenos/vulkan/render_target_cache.cpp
+@@ -70,6 +70,7 @@ namespace shaders {
+ #include "../shaders/vulkan_spirv/resolve_full_64bpp_scaled_cs.h"
+ #include "../shaders/vulkan_spirv/resolve_full_8bpp_cs.h"
+ #include "../shaders/vulkan_spirv/resolve_full_8bpp_scaled_cs.h"
++#include "../shaders/vulkan_spirv/resolve_dxt3aas1111_cs.h"
+ }  // namespace shaders
+ 
+ const VulkanRenderTargetCache::ResolveCopyShaderCode
+@@ -97,6 +98,7 @@ const VulkanRenderTargetCache::ResolveCopyShaderCode
+          shaders::kResolveFull64BPPScaledCS, sizeof(shaders::kResolveFull64BPPScaledCS)},
+         {shaders::kResolveFull128BPPCS, sizeof(shaders::kResolveFull128BPPCS),
+          shaders::kResolveFull128BPPScaledCS, sizeof(shaders::kResolveFull128BPPScaledCS)},
++        {shaders::resolve_dxt3aas1111_cs, sizeof(shaders::resolve_dxt3aas1111_cs), nullptr, 0},
+ };
+ 
+ const VulkanRenderTargetCache::TransferPipelineLayoutInfo
+@@ -564,8 +566,8 @@ bool VulkanRenderTargetCache::Initialize(u32 shared_memory_binding_count) {
+     const draw_state::ResolveCopyShaderTraits& resolve_copy_shader_info =
+         draw_state::kResolveCopyShaderInfo[i];
+     const ResolveCopyShaderCode& resolve_copy_shader_code = kResolveCopyShaders[i];
+-    REX_ASSERT(resolve_copy_shader_code.unscaled && resolve_copy_shader_code.unscaled_size_bytes &&
+-               resolve_copy_shader_code.scaled && resolve_copy_shader_code.scaled_size_bytes);
++    if (draw_resolution_scaled && !resolve_copy_shader_code.scaled) continue;
++    REX_ASSERT(resolve_copy_shader_code.unscaled && resolve_copy_shader_code.unscaled_size_bytes);
+     VkPipeline resolve_copy_pipeline = gpu::vulkan::objects::CreateComputePipeline(
+         vulkan_device, resolve_copy_pipeline_layout_,
+         draw_resolution_scaled ? resolve_copy_shader_code.scaled
+@@ -1055,7 +1057,8 @@ bool VulkanRenderTargetCache::Resolve(IPhysicalMemory& memory, VulkanSharedMemor
+   if (!draw_state::GetResolveInfo(GetXenosSettings(), GetRegisterFile(), memory,
+                                   GetDrawResolutionScaleX(), GetDrawResolutionScaleY(),
+                                   IsFixedRG16TruncatedToMinus1To1(),
+-                                  IsFixedRGBA16TruncatedToMinus1To1(), resolve_info)) {
++                                  IsFixedRGBA16TruncatedToMinus1To1(), resolve_info,
++                                  command_processor_.GetActiveVertexShader())) {
+     return false;
+   }
+ 
+@@ -1081,7 +1084,8 @@ bool VulkanRenderTargetCache::Resolve(IPhysicalMemory& memory, VulkanSharedMemor
+           draw_state::kResolveCopyShaderInfo[static_cast<size_t>(copy_shader)];
+       bool direct_resolved = false;
+       if (GetPath() == Path::kHostRenderTargets) {
+-        if (command_processor_.GetXenosSettings().direct_host_resolve.Get()) {
++        if (copy_shader != draw_state::ResolveCopyShaderIndex::kDXT3AAs1111 &&
++            command_processor_.GetXenosSettings().direct_host_resolve.Get()) {
+           direct_resolved = TryDirectResolve(resolve_info, copy_shader, draw_resolution_scaled);
+           if (direct_resolved) {
+             ++direct_resolve_success_count_;
+@@ -1187,6 +1191,15 @@ bool VulkanRenderTargetCache::Resolve(IPhysicalMemory& memory, VulkanSharedMemor
+           }
+           command_processor_.SubmitBarriers(true);
+           command_buffer.CmdVkDispatch(copy_group_count_x, copy_group_count_y, 1);
++          if (copy_shader == draw_state::ResolveCopyShaderIndex::kDXT3AAs1111) {
++            static bool reported = false;
++            if (!reported) {
++              reported = true;
++              REXGPU_INFO("Kinect command 2 dispatched: {}x{} groups, func {:08X}, ref {:08X}, mask {:08X}",
++                          copy_group_count_x, copy_group_count_y, copy_shader_constants.copy_func,
++                          copy_shader_constants.copy_ref, copy_shader_constants.copy_mask);
++            }
++          }
+ 
+           texture_cache.MarkRangeAsResolved(resolve_info.copy_dest_extent_start,
+                                             resolve_info.copy_dest_extent_length);
