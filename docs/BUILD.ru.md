@@ -1,5 +1,7 @@
 # Сборка на Windows x64
 
+[Русский](BUILD.ru.md) · [English](BUILD.en.md)
+
 Команды выполняются из корня репозитория. Установка инструментов требует времени; первый запуск не является сборкой в один клик.
 
 ## 1. Инструменты
@@ -18,6 +20,8 @@ git -C deps/rexglue-sdk checkout 54dc932a01b044847f022810a6abbb9d4f8ca4d4
 git -C deps/rexglue-sdk submodule update --init --recursive
 Copy-Item config.example.json local.json
 ```
+
+Если скачан ZIP из Releases, распакуйте его и откройте терминал внутри вместо клонирования этого репозитория. Команды клонирования зависимостей всё равно нужны. Для применения патчей требуется Git.
 
 Скачайте [Windows AMD64 SDK 0.14.0](https://github.com/rexglue/rexglue-sdk/releases/download/v0.14.0/rexglue-sdk-0.14.0-win-amd64.zip) и распакуйте так, чтобы существовал файл `sdk/win-amd64/bin/rexglue.exe`. Либо задайте фактическую папку пакета в `sdk_package` файла `local.json`. Исходники SDK и готовый пакет нужны одновременно: исходники используются для изменённого Vulkan-модуля и заголовков, пакет — для генератора и остальных библиотек.
 

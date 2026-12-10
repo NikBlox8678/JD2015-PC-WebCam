@@ -1,0 +1,43 @@
+name: Publish source preview
+
+on:
+  push:
+    branches: [main]
+    paths: [release/version.txt]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: source-release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check out the exact source commit
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Audit tracked publication files
+        run: python3 tools/check_publication.py
+      - name: Package and publish source only
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          version=$(tr -d '\r\n' < release/version.txt)
+          [[ "$version" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-preview([.][0-9]+)?$ ]] || { echo 'Invalid preview version'; exit 1; }
+          archive="JD2015-PC-WebCam-${version}-source.zip"
+          git archive --format=zip --prefix=JD2015-PC-WebCam/ --output="$archive" HEAD
+          sha256sum "$archive" > SHA256SUMS.txt
+          gh release create "$version" "$archive" SHA256SUMS.txt \
+            --target "$GITHUB_SHA" \
+            --title "JD2015 PC WebCam ${version} — source preview" \
+            --notes-file release/NOTES.md \
+            --prerelease
